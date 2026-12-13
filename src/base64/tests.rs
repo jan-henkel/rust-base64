@@ -13,13 +13,7 @@ fn test_range_lengths_do_not_sum_to_64() {
 
 #[test]
 fn test_padding_char_in_range() {
-    // Create a config where the padding character '=' is inside a range.
-    let cfg = Base64Config {
-        ranges: vec![b'='..=b'='],
-        padding: Padding::Optional(b'='),
-    };
-    // validate_config should detect the padding char in a range
-    match validate_config(cfg) {
+    match Base64Config::new(vec![b'='..=b'='], Padding::Optional(b'=')) {
         Err(Base64ConfigError::PaddingCharInRange(c, _)) if c == b'=' => {}
         Err(other) => panic!("expected PaddingCharInRange('='), got {:?}", other),
         Ok(_) => panic!("expected PaddingCharInRange, got Ok"),
@@ -29,7 +23,11 @@ fn test_padding_char_in_range() {
 #[test]
 fn test_invalid_character_detection() {
     let cfg = Base64Config::standard();
-    // '!' is not part of the standard Base64 alphabet
+    // Neither '?' nor '!' belongs to the standard alphabet.
+    assert!(matches!(
+        decode(&cfg, b"?"),
+        Err(Base64Error::InvalidCharacter(b'?'))
+    ));
     let res = decode_to_vec(&cfg, b"SGVsbG8sIS!");
     match res {
         Err(Base64Error::InvalidCharacter(c)) if c == b'!' => {}
@@ -84,19 +82,15 @@ fn test_error_display_and_config_variants() {
 
 #[test]
 fn test_overlapping_ranges_validation() {
-    let cfg = Base64Config {
-        ranges: vec![b'A'..=b'Z', b'Z'..=b'z'],
-        padding: Padding::NoPadding,
-    };
-    match validate_config(cfg) {
-        Err(Base64ConfigError::OverlappingRanges(_, _)) => {},
+    match Base64Config::new(vec![b'A'..=b'Z', b'Z'..=b'z'], Padding::NoPadding) {
+        Err(Base64ConfigError::OverlappingRanges(_, _)) => {}
         Err(other) => panic!("expected overlapping ranges error, got {:?}", other),
         Ok(_) => panic!("expected overlapping ranges error, got Ok"),
     }
 }
 
 #[test]
-fn test_count_trailing_pad_characters_and_validate_errors() {
+fn test_padding_errors() {
     let std = Base64Config::standard();
     // Too many '=' padding (3) should error
     let res = decode_to_vec(&std, b"AAAA===");
@@ -130,16 +124,15 @@ fn test_pack_unpack_roundtrip_and_byte_mappings() {
     // pack/unpack roundtrip
     let raw = [0x01u8, 0x02u8, 0x03u8];
     let segments = unpack_triplet(&raw);
-    let out = pack_triplet(&segments);
+    let out = pack_triplet(segments);
     assert_eq!(out, raw);
 
-    // encode_byte/decode_byte mapping for standard config
+    // First and last values in the standard alphabet
     let std = Base64Config::standard();
     assert_eq!(encode_byte(&std, 0), b'A');
-    assert_eq!(decode_byte(&std, b'A'), 0);
-    // last value 63 -> '/'
+    assert_eq!(std.decode_table[b'A' as usize], 0);
     assert_eq!(encode_byte(&std, 63), b'/');
-    assert_eq!(decode_byte(&std, b'/'), 63);
+    assert_eq!(std.decode_table[b'/' as usize], 63);
 }
 
 #[test]
@@ -154,14 +147,15 @@ fn test_chunk_iter_partial() {
 }
 
 #[test]
-fn test_config_constructors() {
-    // call url and mime constructors to increase coverage
-    let _ = Base64Config::url();
-    let _ = Base64Config::mime();
+fn decode_url_alphabet() {
+    assert_eq!(
+        decode_to_vec(&Base64Config::url(), b"-_8").unwrap(),
+        [251, 255]
+    );
 }
 
 #[test]
-fn test_no_padding_count_and_encode_branch() {
+fn test_no_padding() {
     // construct a standard-like config but with NoPadding
     let cfg = Base64Config::new(
         vec![
@@ -175,35 +169,39 @@ fn test_no_padding_count_and_encode_branch() {
     )
     .expect("valid config");
 
-    // count_trailing_pad_characters should return 0 for NoPadding
-    let trailing = count_trailing_pad_characters(&cfg, b"AA=");
-    assert_eq!(trailing, 0);
-
-    // encode should take the NoPadding branch (chain empty) and succeed
+    assert!(matches!(
+        decode(&cfg, b"AA="),
+        Err(Base64Error::InvalidCharacter(b'='))
+    ));
     let enc = encode_to_vec(&cfg, b"Hi");
-    // should not contain '=' as padding
-    assert!(!enc.contains(&b'='));
-    assert!(!enc.is_empty());
+    assert_eq!(enc, b"SGk");
 }
 
 #[test]
-fn test_validate_direct_branches() {
-    // Required padding invalid length
-    let mime = Base64Config::mime();
-    match validate_base64(&mime, b"AA") {
-        Err(Base64Error::InvalidLength(len, _)) if len == 2 => {}
-        other => panic!("expected InvalidLength, got {:?}", other),
-    }
-
-    // Optional padding with padding present but length not multiple of 4
+fn decode_reports_errors_before_iteration() {
+    assert!(matches!(
+        decode(&Base64Config::mime(), b"AA"),
+        Err(Base64Error::InvalidLength(2, b'='))
+    ));
     let std = Base64Config::standard();
-    match validate_base64(&std, b"AA=") {
-        Err(Base64Error::HasPaddingAndLengthNotMultipleOf4(len)) if len == 3 => {}
-        other => panic!(
-            "expected HasPaddingAndLengthNotMultipleOf4, got {:?}",
-            other
-        ),
-    }
+    assert!(matches!(
+        decode(&std, b"AA="),
+        Err(Base64Error::HasPaddingAndLengthNotMultipleOf4(3))
+    ));
+
+    let mut input = [b'A'; 67];
+    input[1] = b'!';
+    input[64] = b'?';
+    input[66] = b'=';
+    assert!(matches!(
+        decode(&std, &input),
+        Err(Base64Error::InvalidCharacter(b'?'))
+    ));
+    input[63..].fill(b'=');
+    assert!(matches!(
+        decode(&std, &input),
+        Err(Base64Error::TooManyPaddingCharacters(3))
+    ));
 }
 
 #[test]
@@ -215,11 +213,15 @@ fn test_encode_byte_no_match_returns_zero() {
 }
 
 #[test]
-fn test_decode_byte_no_match_returns_zero() {
-    let std = Base64Config::standard();
-    // pick a byte that is not part of the Base64 alphabet (e.g. '?')
-    // decode_byte should return 0 for characters not in any range
-    assert_eq!(decode_byte(&std, b'?'), 0u8);
+fn decode_custom_alphabet_across_group_boundaries() {
+    let cfg = Base64Config::new(vec![240..=255, 0..=47], Padding::Optional(b'~')).unwrap();
+    let data: Vec<u8> = (0..49).map(|i| i * 4).collect();
+    for len in 44..=49 {
+        let encoded = encode_to_vec(&cfg, &data[..len]);
+        assert_eq!(decode_to_vec(&cfg, &encoded).unwrap(), &data[..len]);
+    }
+    // A single unpadded symbol is accepted and contributes no whole byte.
+    assert_eq!(decode_to_vec(&cfg, &[255]).unwrap(), b"");
 }
 
 #[test]
