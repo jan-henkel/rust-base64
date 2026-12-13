@@ -8,7 +8,10 @@ pub enum Padding {
     NoPadding,
 }
 
+const INVALID: u8 = u8::MAX;
+
 pub struct Base64Config {
+    decode_table: [u8; 256],
     ranges: Vec<RangeInclusive<u8>>,
     padding: Padding,
 }
@@ -93,8 +96,35 @@ impl Base64Config {
         ranges: Vec<RangeInclusive<u8>>,
         padding: Padding,
     ) -> Result<Self, Base64ConfigError> {
-        let config = Self { ranges, padding };
-        validate_config(config)
+        for (i, range) in ranges.iter().enumerate() {
+            for other in &ranges[i + 1..] {
+                if range.end() >= other.start() && range.start() <= other.end() {
+                    return Err(Base64ConfigError::OverlappingRanges(
+                        range.clone(),
+                        other.clone(),
+                    ));
+                }
+            }
+        }
+        if let Padding::Required(c) | Padding::Optional(c) = padding {
+            if let Some(range) = ranges.iter().find(|r| r.contains(&c)) {
+                return Err(Base64ConfigError::PaddingCharInRange(c, range.clone()));
+            }
+        }
+        let len = ranges.iter().map(|r| r.len()).sum::<usize>();
+        if len != 64 {
+            return Err(Base64ConfigError::RangeLengthsDoNotSumTo64(len));
+        }
+
+        let mut decode_table = [INVALID; 256];
+        for (value, byte) in ranges.iter().cloned().flatten().enumerate() {
+            decode_table[byte as usize] = value as u8;
+        }
+        Ok(Self {
+            ranges,
+            padding,
+            decode_table,
+        })
     }
     #[allow(dead_code)]
     pub fn standard() -> Self {
@@ -140,113 +170,6 @@ impl Base64Config {
     }
 }
 
-fn choose2<'a, Type: 'a>(
-    iter: impl Iterator<Item = &'a Type> + Clone,
-) -> impl Iterator<Item = (&'a Type, &'a Type)> {
-    let mut n: usize = 1;
-    let mut outer = iter.clone().peekable();
-    let mut inner = iter.clone().skip(1);
-    std::iter::from_fn(move || {
-        let outer_el;
-        if let Some(inner_el) = inner.next() {
-            outer_el = *outer.peek()?;
-            return Some((outer_el, inner_el));
-        } else {
-            _ = outer.next()?;
-            outer_el = *outer.peek()?;
-            inner = iter.clone().skip({
-                n += 1;
-                n
-            });
-            let inner_el = inner.next()?;
-            return Some((outer_el, inner_el));
-        }
-    })
-}
-
-fn ranges_overlap<T: std::cmp::PartialOrd>(r1: &RangeInclusive<T>, r2: &RangeInclusive<T>) -> bool {
-    !((r1.end() < r2.start()) || (r1.start() > r2.end()))
-}
-
-fn validate_config(config: Base64Config) -> Result<Base64Config, Base64ConfigError> {
-    if let Some((r1, r2)) = choose2(config.ranges.iter())
-        .filter(|(r1, r2)| ranges_overlap(r1, r2))
-        .next()
-    {
-        return Err(Base64ConfigError::OverlappingRanges(r1.clone(), r2.clone()));
-    }
-    if let Padding::Required(c) | Padding::Optional(c) = config.padding {
-        for r in &config.ranges {
-            if r.contains(&c) {
-                return Err(Base64ConfigError::PaddingCharInRange(c, r.clone()));
-            }
-        }
-    }
-    let len_sum = config.ranges.iter().map(|r| r.len()).sum::<usize>();
-    if len_sum != 64usize {
-        return Err(Base64ConfigError::RangeLengthsDoNotSumTo64(len_sum));
-    }
-    return Ok(config);
-}
-
-fn count_trailing_pad_characters(config: &Base64Config, base64_encoded_bytes: &[u8]) -> usize {
-    fn count_from_back(bytes: &[u8], p: u8) -> usize {
-        match bytes
-            .iter()
-            .rev()
-            .enumerate()
-            .map_while(|(i, c)| if i <= 2 && *c == p { Some(i) } else { None })
-            .last()
-        {
-            Some(i) => i + 1,
-            None => 0,
-        }
-    }
-    if let Padding::Required(p) | Padding::Optional(p) = config.padding {
-        return count_from_back(base64_encoded_bytes, p);
-    } else {
-        return 0;
-    }
-}
-
-fn validate_base64(
-    config: &Base64Config,
-    base64_encoded_bytes: &[u8],
-) -> Result<usize, Base64Error> {
-    let trailing_pad_count = count_trailing_pad_characters(config, base64_encoded_bytes);
-    if trailing_pad_count >= 3 {
-        return Err(Base64Error::TooManyPaddingCharacters(trailing_pad_count));
-    }
-    for c in base64_encoded_bytes.iter().rev().skip(trailing_pad_count) {
-        if !config.ranges.iter().any(|r| r.contains(&c)) {
-            return Err(Base64Error::InvalidCharacter(*c));
-        }
-    }
-    let length = base64_encoded_bytes.len();
-    if let Padding::Required(c) = config.padding {
-        if length % 4 != 0 {
-            return Err(Base64Error::InvalidLength(length, c));
-        }
-    }
-    if let Padding::Optional(_) = config.padding {
-        if trailing_pad_count != 0 && length % 4 != 0 {
-            return Err(Base64Error::HasPaddingAndLengthNotMultipleOf4(length));
-        }
-    }
-    Ok(length - trailing_pad_count)
-}
-
-fn decode_byte(config: &Base64Config, b: u8) -> u8 {
-    let mut offset = 0;
-    for r in &config.ranges {
-        if r.contains(&b) {
-            return b - r.start() + offset;
-        }
-        offset += r.len() as u8;
-    }
-    return 0u8;
-}
-
 fn encode_byte(config: &Base64Config, b: u8) -> u8 {
     let mut b_minus_offset = b;
     for r in &config.ranges {
@@ -273,19 +196,8 @@ fn unpack_triplet(raw_triplet: &[u8]) -> [u8; 4] {
     ]
 }
 
-fn pack_triplet(encoded_triplet: &[u8]) -> [u8; 3] {
-    let bits_per_element: usize = 6;
-    let bits_per_byte: usize = 8;
-    let number = (encoded_triplet[0] as u32) << bits_per_element * 3
-        | (encoded_triplet[1] as u32) << bits_per_element * 2
-        | (encoded_triplet[2] as u32) << bits_per_element * 1
-        | (encoded_triplet[3] as u32);
-    let byte_mask = (1u32 << bits_per_byte) - 1;
-    [
-        ((number >> bits_per_byte * 2) & byte_mask) as u8,
-        ((number >> bits_per_byte * 1) & byte_mask) as u8,
-        (number & byte_mask) as u8,
-    ]
+fn pack_triplet([a, b, c, d]: [u8; 4]) -> [u8; 3] {
+    [a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]
 }
 
 fn chunk_iter<T: Default + Copy, const CHUNK_SIZE: usize, U: Iterator<Item = T> + Clone>(
@@ -303,28 +215,56 @@ fn chunk_iter<T: Default + Copy, const CHUNK_SIZE: usize, U: Iterator<Item = T> 
 
 pub fn decode<'a>(
     config: &'a Base64Config,
-    base64_encoded_bytes: &'a [u8],
+    input: &'a [u8],
 ) -> Result<impl Iterator<Item = u8> + use<'a>, Base64Error> {
-    let unpadded_length = validate_base64(config, &base64_encoded_bytes)?;
-    let pad_length = (4 - (unpadded_length % 4)) % 4;
-    let zeroes = [0u8].repeat(pad_length);
-    let padded_base64_encoded_bytes = base64_encoded_bytes.iter().map(|c| *c).chain(zeroes);
-    let padded_segments = padded_base64_encoded_bytes.map(|b| decode_byte(config, b));
-    let chunked_segments = chunk_iter::<u8, 4, _>(&padded_segments);
-    let chunked_bytes = chunked_segments.map(|chunk| pack_triplet(chunk.as_slice()));
-    let decoded_bytes = chunked_bytes.flatten();
-    let bits_per_segment = 6usize;
-    let bits_per_byte = 8usize;
-    let num_bytes_unpadded = (unpadded_length * bits_per_segment) / bits_per_byte;
-    Ok(decoded_bytes.take(num_bytes_unpadded))
+    let pad = match config.padding {
+        Padding::Required(p) | Padding::Optional(p) => {
+            input.iter().rev().take(3).take_while(|&&b| b == p).count()
+        }
+        Padding::NoPadding => 0,
+    };
+    if pad == 3 {
+        return Err(Base64Error::TooManyPaddingCharacters(pad));
+    }
+
+    // Report the rightmost invalid byte before checking the length.
+    let payload = &input[..input.len() - pad];
+    let table = &config.decode_table;
+    for &byte in payload.iter().rev() {
+        if table[byte as usize] == INVALID {
+            return Err(Base64Error::InvalidCharacter(byte));
+        }
+    }
+    let len = input.len();
+    if !len.is_multiple_of(4) {
+        match config.padding {
+            Padding::Required(p) => return Err(Base64Error::InvalidLength(len, p)),
+            Padding::Optional(_) if pad != 0 => {
+                return Err(Base64Error::HasPaddingAndLengthNotMultipleOf4(len));
+            }
+            _ => {}
+        }
+    }
+
+    let (groups, tail) = payload.as_chunks::<4>();
+    let triples = groups
+        .iter()
+        .flat_map(|group| pack_triplet(group.map(|b| table[b as usize])));
+
+    // A tail of one, two or three symbols contains zero, one or two whole bytes.
+    let mut last = [0; 4];
+    for (value, &byte) in last.iter_mut().zip(tail) {
+        *value = table[byte as usize];
+    }
+    Ok(triples.chain(
+        pack_triplet(last)
+            .into_iter()
+            .take(tail.len().saturating_sub(1)),
+    ))
 }
 
-pub fn decode_to_vec(
-    config: &Base64Config,
-    base64_encoded_bytes: &[u8],
-) -> Result<Vec<u8>, Base64Error> {
-    let decoded_iter = decode(config, base64_encoded_bytes)?;
-    Ok(Vec::from_iter(decoded_iter))
+pub fn decode_to_vec(config: &Base64Config, input: &[u8]) -> Result<Vec<u8>, Base64Error> {
+    Ok(decode(config, input)?.collect())
 }
 
 pub fn encode(config: &Base64Config, bytes: &[u8]) -> impl Iterator<Item = u8> {

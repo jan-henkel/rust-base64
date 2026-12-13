@@ -1,5 +1,5 @@
 mod base64;
-use base64::{decode_to_vec, encode_to_vec, Base64Config};
+use base64::{Base64Config, decode_to_vec, encode_to_vec};
 use clap::{Parser, ValueEnum};
 use std::io::{self, Read, Write};
 
